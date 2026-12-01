@@ -11,6 +11,7 @@ import merchantRouter from './route/merchant.ts'
 import resetRouter from "./route/reset.ts"
 import catalogRouter from "./route/catalog.ts"
 import chatRouter from "./route/chat.ts"
+import adminCategoryRouter from "./route/adminCategory.ts"
 import cors from "cors"
 
 const PORT = Number(process.env.PORT) || 4000
@@ -83,6 +84,7 @@ app.use("/create", merchantRouter)
 app.use("/reset", resetRouter)
 app.use("/catalog", catalogRouter)
 app.use("/chat", chatRouter)
+app.use("/admin/categories", adminCategoryRouter)
 // 404 page handler
 app.use((_req: Request, res: Response, _next:NextFunction) => {
     res.status(404).json({

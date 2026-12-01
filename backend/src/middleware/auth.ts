@@ -6,21 +6,21 @@ import dotenv from "dotenv"
 dotenv.config()
 
 
-export function requireAuth(req: Request, res:Response, next: NextFunction){
+function authenticate(req: Request, res:Response, next: NextFunction, failureStatus: 401 | 403){
     const authHeader = req.header("Authorization")
 
     if(!authHeader){
-        return res.status(401).json({message: "Invalid Authorization Header"})
+        return res.status(failureStatus).json({message: "Invalid Authorization Header"})
     }
 
     if(!authHeader.startsWith("Bearer ")){
-        return res.status(401).json({message: "Invalid Authorization Header, Expected Bearer <token>"})
+        return res.status(failureStatus).json({message: "Invalid Authorization Header, Expected Bearer <token>"})
     }
 
     const token = authHeader.slice(7).trim()
 
     if(!token){
-        return res.status(401).json({message: "Missing Token"})
+        return res.status(failureStatus).json({message: "Missing Token"})
     }
 
     const secret = process.env.JWT_TOKEN
@@ -37,18 +37,26 @@ export function requireAuth(req: Request, res:Response, next: NextFunction){
             return next()
         }
 
-        return res.status(401).json({message: "invalid token payload"})
+        return res.status(failureStatus).json({message: "invalid token payload"})
     }
     catch(err){
 
         if(err instanceof jwt.TokenExpiredError){
-            return res.status(401).json({message: "Token have expired"})
+            return res.status(failureStatus).json({message: "Token have expired"})
         }
 
         if(err instanceof jwt.JsonWebTokenError){
-            return res.status(401).json({message: "Invalid Token"})
+            return res.status(failureStatus).json({message: "Invalid Token"})
         }
         console.error(err)
         return res.status(500).json({message: "Internal server error"})
     }
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction){
+    return authenticate(req,res,next,401)
+}
+
+export function requireAdminAuth(req: Request, res: Response, next: NextFunction){
+    return authenticate(req,res,next,403)
 }
