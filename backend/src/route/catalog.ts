@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from "express"
+import { response, Router, type Request, type Response } from "express"
 import { requireAuth } from "../middleware/auth.ts"
 import { Prisma } from "../generated/prisma/client.ts"
 import { prisma } from "../lib/db.ts"
@@ -10,6 +10,31 @@ const catalogRouter = Router()
 const MAX_PRICE = 2_147_483_647
 
 class InputError extends Error { }
+
+async function readCategoryId(value: unknown): Promise<string> {
+  if (value === undefined) {
+    const fallback = await prisma.category.findFirst({ where: { isFallback: true } })
+    if (!fallback) {
+      // Server misconfiguration, not a bad request -- let it fall through to the 500 handler.
+      throw new Error("No fallback category configured. Run the seed script.")
+    }
+    return fallback.id
+  }
+
+  if (typeof value !== "string" || !value.trim()) {
+    throw new InputError("categoryId must be a non-empty string")
+  }
+
+  const category = await prisma.category.findUnique({
+    where: { id: value.trim()} ,
+    select: { id: true}
+  })
+
+  if(!category) {
+    throw new InputError("Unknown categoryId")
+  }
+  return category.id
+}
 
 
 function readInteger(value: unknown, field: string): number {
@@ -40,7 +65,7 @@ function normalizeTags(value: unknown): string[] {
   return [...new Set(names)]
 }
 
-function readListingBody(body: unknown, quantityField: "stock" | "durationMin",) {
+async function readListingBody(body: unknown, quantityField: "stock" | "durationMin",) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new InputError("Invalid request body")
   }
@@ -55,7 +80,8 @@ function readListingBody(body: unknown, quantityField: "stock" | "durationMin",)
     name: input.name.trim(),
     price: readInteger(input.price, "price"),
     quantity: readInteger(input[quantityField] ?? 0, quantityField),
-    tags: normalizeTags(input.tags ?? [])
+    tags: normalizeTags(input.tags ?? []),
+    categoryId: await readCategoryId(input.categoryId)
   }
 }
 
@@ -133,12 +159,22 @@ function buildTagLinks(tags: string[]) {
   }))
 }
 
+const categorySelect = {
+  id: true,
+  name: true,
+  slug: true,
+  isFallback: true,
+} satisfies Prisma.CategorySelect
+
 const productInclude = {
   merchant: {
     select: { id: true, namaToko: true },
   },
   productTags: {
     include: { tag: true },
+  },
+  category: {
+    select: categorySelect
   },
 } satisfies Prisma.ProductInclude
 
@@ -148,6 +184,9 @@ const serviceInclude = {
   },
   serviceTags: {
     include: { tag: true },
+  },
+  category: {
+    select: categorySelect
   },
 } satisfies Prisma.ServiceInclude
 
@@ -173,7 +212,7 @@ function handleError(error: unknown, res: Response) {
   })
 }
 
-function readCatalogUpdate(
+async function readCatalogUpdate(
   body: unknown,
   quantityField: "stock" | "durationMin",
 ) {
@@ -209,6 +248,7 @@ function readCatalogUpdate(
     price?: number
     stock?: number
     durationMin?: number
+    categoryId?: string
   } = {}
 
   if ("name" in input) {
@@ -251,6 +291,10 @@ function readCatalogUpdate(
       input[quantityField],
       quantityField,
     )
+  }
+
+  if("categoryId" in input) {
+    data.categoryId = await readCategoryId(input.categoryId)
   }
 
   return data
@@ -469,11 +513,12 @@ catalogRouter.post("/merchants/:merchantId/products", requireAuth, catalogMutati
       return res.status(400).json({ message: "Invalid Merchant ID" })
     }
 
-    const input = readListingBody(req.body, "stock")
+    const input = await readListingBody(req.body, "stock")
 
     const data = await prisma.product.create({
       data: {
         merchantId,
+        categoryId: input.categoryId,
         name: input.name,
         price: input.price,
         stock: input.quantity,
@@ -502,11 +547,12 @@ catalogRouter.post("/merchants/:merchantId/services", requireAuth, catalogMutati
       return res.status(400).json({ message: "Invalid Merchant ID" })
     }
 
-    const input = readListingBody(req.body, "durationMin")
+    const input = await readListingBody(req.body, "durationMin")
 
     const data = await prisma.service.create({
       data: {
         merchantId,
+        categoryId: input.categoryId,
         name: input.name,
         price: input.price,
         durationMin: input.quantity,
@@ -537,7 +583,7 @@ catalogRouter.patch("/merchants/:merchantId/products/:productId", requireAuth, c
       throw new InputError("Invalid merchant or product ID")
     }
 
-    const updateData = readCatalogUpdate(req.body, "stock")
+    const updateData = await readCatalogUpdate(req.body, "stock")
 
     const data = await prisma.product.update({
       where: {
@@ -566,7 +612,7 @@ catalogRouter.patch("/merchants/:merchantId/services/:serviceId", requireAuth, c
       throw new InputError("Invalid merchant or service ID")
     }
 
-    const updateData = readCatalogUpdate(req.body, "durationMin")
+    const updateData = await readCatalogUpdate(req.body, "durationMin")
 
     const data = await prisma.service.update({
       where: {
@@ -635,6 +681,15 @@ catalogRouter.delete("/merchants/:merchantId/services/:serviceId", requireAuth, 
   catch(err){
     return handleMutationError(err, res, "Service")
   }
+})
+
+// handler for catalog read
+
+catalogRouter.get("/categories", async (_req: Request, res: Response) => {
+  const data = await prisma.category.findMany({
+    select: categorySelect,
+    orderBy: [{ isFallback: "asc"}, {name: "asc"}]
+  })
 })
 
 export default catalogRouter
