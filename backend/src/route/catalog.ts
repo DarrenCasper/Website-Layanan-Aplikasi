@@ -4,6 +4,8 @@ import { Prisma } from "../generated/prisma/client.ts"
 import { prisma } from "../lib/db.ts"
 import { requireMerchantAccess } from "../middleware/merchantAccess.ts"
 import { catalogSearchLimiter, catalogMutationLimiter } from "../middleware/rateLimiter.ts"
+import { queryObjects } from "node:v8";
+import { objectEnumValues, raw } from "@prisma/client/runtime/binary";
 
 const catalogRouter = Router()
 
@@ -26,11 +28,11 @@ async function readCategoryId(value: unknown): Promise<string> {
   }
 
   const category = await prisma.category.findUnique({
-    where: { id: value.trim()} ,
-    select: { id: true}
+    where: { id: value.trim() },
+    select: { id: true }
   })
 
-  if(!category) {
+  if (!category) {
     throw new InputError("Unknown categoryId")
   }
   return category.id
@@ -96,6 +98,22 @@ function readQueryText(value: unknown, field: string, maxLength: number): string
 }
 
 function readSearchQuery(query: Request["query"]) {
+
+  const rawCategory = query.category
+
+  if (
+    Object.keys(query).some((key) => key.startsWith("category[")) ||
+    (rawCategory !== undefined && typeof rawCategory !== "string")
+  ) {
+    throw new InputError("category must be a single slug")
+  }
+
+  const categorySlug = readQueryText(rawCategory, "category", 191)
+
+  if (rawCategory !== undefined && (!categorySlug || categorySlug.includes(","))) {
+    throw new InputError("category must be a single slug")
+  }
+
   const q = readQueryText(query.q, "q", 100)
   const merchantId = readQueryText(query.merchantId, "merchantId", 191)
 
@@ -105,12 +123,12 @@ function readSearchQuery(query: Request["query"]) {
 
   const minPrice = rawMinPrice ? Number(rawMinPrice) : null
   const maxPrice = rawMaxPrice ? Number(rawMaxPrice) : null
-  
+
   if ((minPrice !== null && (!Number.isInteger(minPrice) || minPrice < 0 || minPrice > MAX_PRICE))) {
     throw new InputError("minPrice must be non-negative integers")
   } // handler for minPrice and maxPrice being non-negative numbers and a number not other types
 
-  if((maxPrice !== null && (!Number.isInteger(maxPrice) || maxPrice < 0 || maxPrice > MAX_PRICE))) {
+  if ((maxPrice !== null && (!Number.isInteger(maxPrice) || maxPrice < 0 || maxPrice > MAX_PRICE))) {
     throw new InputError("maxPrice must be non-negative integers")
   }
 
@@ -135,12 +153,28 @@ function readSearchQuery(query: Request["query"]) {
 
   const sort = readQueryText(query.sort, "sort", 20) || "default"
 
-  if(sort !== "default" && sort !== "price_asc" && sort !== "price_desc") {
+  if (sort !== "default" && sort !== "price_asc" && sort !== "price_desc") {
     throw new InputError("sort must be default, price_asc or price_desc")
   }
 
-  return { q, tags, merchantId, page, limit, minPrice, maxPrice, sort }
+  return { q, tags, merchantId, page, limit, minPrice, maxPrice, sort, categorySlug }
 }
+
+// undefined = no category filter requested at all.
+// null = a category slug was given but doesn't match any real category -- callers
+// must treat this as "zero results", not as "no filter", or an unknown/typo'd slug
+// silently returns everything instead of nothing.
+async function findCategoryIdBySlug(slug: string): Promise<string | null | undefined> {
+  if(!slug) return undefined
+
+  const category = await prisma.category.findUnique({
+    where: { slug },
+    select: { id: true}
+  })
+
+  return category?.id ?? null
+}
+
 
 // Escape SQL LIKE special characters for literal substring searches.
 function escapeSearch(value: string): string {
@@ -293,7 +327,7 @@ async function readCatalogUpdate(
     )
   }
 
-  if("categoryId" in input) {
+  if ("categoryId" in input) {
     data.categoryId = await readCategoryId(input.categoryId)
   }
 
@@ -319,13 +353,23 @@ function handleMutationError(
 }
 catalogRouter.get("/products", catalogSearchLimiter, async (req: Request, res: Response) => {
   try {
-    const { q, tags, merchantId, page, limit, maxPrice, minPrice, sort } = readSearchQuery(req.query)
+    const { q, tags, merchantId, page, limit, maxPrice, minPrice, sort, categorySlug } = readSearchQuery(req.query)
 
     const priceCondition = minPrice !== null || maxPrice !== null ? {
-      ...(minPrice !== null ? {gte: minPrice} : {}),
-      ...(maxPrice  !== null ? {lte: maxPrice} : {}),
-    }:
-    undefined
+      ...(minPrice !== null ? { gte: minPrice } : {}),
+      ...(maxPrice !== null ? { lte: maxPrice } : {}),
+    } :
+      undefined
+
+    const categoryId = await findCategoryIdBySlug(categorySlug)
+
+    if (categoryId === null) {
+      // category slug given but matched nothing real -- zero results, not "ignore the filter".
+      return res.json({
+        data: [],
+        pagination: { page, limit, total: 0, totalPages: 0 }
+      })
+    }
 
     const where: Prisma.ProductWhereInput = {
       merchant: {
@@ -333,7 +377,11 @@ catalogRouter.get("/products", catalogSearchLimiter, async (req: Request, res: R
       }
     }
 
-    if(priceCondition){
+    if (categoryId !== undefined) {
+      where.categoryId = categoryId
+    }
+    
+    if (priceCondition) {
       where.price = priceCondition
     }
 
@@ -369,18 +417,18 @@ catalogRouter.get("/products", catalogSearchLimiter, async (req: Request, res: R
       }
     }
 
-    let orderBy: Prisma.ProductOrderByWithRelationInput[] = [ {id: "asc"}]
+    let orderBy: Prisma.ProductOrderByWithRelationInput[] = [{ id: "asc" }]
 
-    if (sort === "price_asc"){
+    if (sort === "price_asc") {
       orderBy = [
-        {price: "asc"},
-        {id: "asc"}
+        { price: "asc" },
+        { id: "asc" }
       ]
     }
     else if (sort === "price_desc") {
       orderBy = [
-        {price: "desc"},
-        {id: "desc"}
+        { price: "desc" },
+        { id: "desc" }
       ]
     }
 
@@ -412,13 +460,23 @@ catalogRouter.get("/products", catalogSearchLimiter, async (req: Request, res: R
 
 catalogRouter.get("/services", catalogSearchLimiter, async (req: Request, res: Response) => {
   try {
-    const { q, tags, merchantId, page, limit, maxPrice, minPrice, sort } = readSearchQuery(req.query)
+    const { q, tags, merchantId, page, limit, maxPrice, minPrice, sort, categorySlug } = readSearchQuery(req.query)
 
     const priceCondition = minPrice !== null || maxPrice !== null ? {
-      ...(minPrice !== null ? {gte: minPrice} : {}),
-      ...(maxPrice !== null ? {lte: maxPrice} : {})
+      ...(minPrice !== null ? { gte: minPrice } : {}),
+      ...(maxPrice !== null ? { lte: maxPrice } : {})
     } :
-    undefined
+      undefined
+
+    const categoryId = await findCategoryIdBySlug(categorySlug)
+
+    if (categoryId === null) {
+      // category slug given but matched nothing real -- zero results, not "ignore the filter".
+      return res.json({
+        data: [],
+        pagination: { page, limit, total: 0, totalPages: 0 }
+      })
+    }
 
     const where: Prisma.ServiceWhereInput = {
       merchant: {
@@ -426,7 +484,11 @@ catalogRouter.get("/services", catalogSearchLimiter, async (req: Request, res: R
       },
     }
 
-    if(priceCondition){
+    if(categoryId !== undefined) {
+      where.categoryId = categoryId
+    }
+
+    if (priceCondition) {
       where.price = priceCondition
     }
 
@@ -463,18 +525,18 @@ catalogRouter.get("/services", catalogSearchLimiter, async (req: Request, res: R
       }
     }
 
-    let orderBy: Prisma.ServiceOrderByWithRelationInput[] = [{ id: "asc"}]
+    let orderBy: Prisma.ServiceOrderByWithRelationInput[] = [{ id: "asc" }]
 
-    if (sort === "price_asc"){
+    if (sort === "price_asc") {
       orderBy = [
-        {price: "asc"},
-        {id: "asc"}
+        { price: "asc" },
+        { id: "asc" }
       ]
     }
     else if (sort === "price_desc") {
       orderBy = [
-        {price: "desc"},
-        {id: "desc"}
+        { price: "desc" },
+        { id: "desc" }
       ]
     }
     const [data, total] = await prisma.$transaction([
@@ -576,8 +638,8 @@ catalogRouter.post("/merchants/:merchantId/services", requireAuth, catalogMutati
 // next is the update routes for products and services, which are also protected by auth
 
 catalogRouter.patch("/merchants/:merchantId/products/:productId", requireAuth, catalogMutationLimiter, requireMerchantAccess, async (req: Request, res: Response) => {
-  try{
-    const {merchantId, productId} = req.params
+  try {
+    const { merchantId, productId } = req.params
 
     if (typeof merchantId !== "string" || typeof productId !== "string") {
       throw new InputError("Invalid merchant or product ID")
@@ -599,14 +661,14 @@ catalogRouter.patch("/merchants/:merchantId/products/:productId", requireAuth, c
       data,
     })
   }
-  catch(err){
+  catch (err) {
     return handleMutationError(err, res, "Product")
   }
 })
 
 catalogRouter.patch("/merchants/:merchantId/services/:serviceId", requireAuth, catalogMutationLimiter, requireMerchantAccess, async (req: Request, res: Response) => {
-  try{
-    const {merchantId, serviceId} = req.params
+  try {
+    const { merchantId, serviceId } = req.params
 
     if (typeof merchantId !== "string" || typeof serviceId !== "string") {
       throw new InputError("Invalid merchant or service ID")
@@ -628,7 +690,7 @@ catalogRouter.patch("/merchants/:merchantId/services/:serviceId", requireAuth, c
       data,
     })
   }
-  catch(err){
+  catch (err) {
     return handleMutationError(err, res, "Service")
   }
 })
@@ -636,9 +698,9 @@ catalogRouter.patch("/merchants/:merchantId/services/:serviceId", requireAuth, c
 // last one is the delete routes for products and services, which are also protected by auth
 
 catalogRouter.delete("/merchants/:merchantId/products/:productId", requireAuth, catalogMutationLimiter, requireMerchantAccess, async (req: Request, res: Response) => {
-  try{
-    const {merchantId, productId} = req.params
-    
+  try {
+    const { merchantId, productId } = req.params
+
     if (typeof merchantId !== "string" || typeof productId !== "string") {
       throw new InputError("Invalid merchant or product ID")
     }
@@ -654,15 +716,15 @@ catalogRouter.delete("/merchants/:merchantId/products/:productId", requireAuth, 
       message: "Product succesfully deleted"
     })
   }
-  catch(err){
+  catch (err) {
     return handleMutationError(err, res, "Product")
   }
 })
 
 catalogRouter.delete("/merchants/:merchantId/services/:serviceId", requireAuth, catalogMutationLimiter, requireMerchantAccess, async (req: Request, res: Response) => {
-  try{
-    const {merchantId, serviceId} = req.params
-    
+  try {
+    const { merchantId, serviceId } = req.params
+
     if (typeof merchantId !== "string" || typeof serviceId !== "string") {
       throw new InputError("Invalid merchant or service ID")
     }
@@ -678,7 +740,7 @@ catalogRouter.delete("/merchants/:merchantId/services/:serviceId", requireAuth, 
       message: "Service succesfully deleted"
     })
   }
-  catch(err){
+  catch (err) {
     return handleMutationError(err, res, "Service")
   }
 })
@@ -688,8 +750,10 @@ catalogRouter.delete("/merchants/:merchantId/services/:serviceId", requireAuth, 
 catalogRouter.get("/categories", async (_req: Request, res: Response) => {
   const data = await prisma.category.findMany({
     select: categorySelect,
-    orderBy: [{ isFallback: "asc"}, {name: "asc"}]
+    orderBy: [{ isFallback: "asc" }, { name: "asc" }]
   })
+
+  return res.status(200).json({ data })
 })
 
 export default catalogRouter
