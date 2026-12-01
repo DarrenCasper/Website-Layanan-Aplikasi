@@ -67,12 +67,16 @@ model Product {
   price       Int     @default(0)
   stock       Int     @default(0)
   description String? @db.Text
+  categoryId  String
+
+  category   Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
 
   merchant    Merchant     @relation(fields: [merchantId], references: [id])
   productTags ProductTag[]
 
   @@index([merchantId])
   @@index([name])
+  @@index([categoryId])
 }
 
 model Service {
@@ -82,12 +86,15 @@ model Service {
   price       Int          @default(0)
   durationMin Int          @default(0)
   description String?
+  categoryId  String
   serviceTags ServiceTag[]
 
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   merchant Merchant @relation(fields: [merchantId], references: [id])
 
   @@index([merchantId])
   @@index([name])
+  @@index([categoryId])
 }
 
 model Tag {
@@ -159,4 +166,16 @@ model Message {
   sender User @relation("SentMessages", fields: [senderId], references: [id])
 
   @@index([conversationId, createdAt, id])
+}
+
+model Category {
+  id         String   @id @default(cuid())
+  name       String   @unique
+  slug       String   @unique
+  isFallback Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  products Product[]
+  services Service[]
 }
