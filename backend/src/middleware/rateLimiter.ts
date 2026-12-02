@@ -34,3 +34,12 @@ export const catalogMutationLimiter = rateLimit({
     legacyHeaders: false,
     keyGenerator: (req: Request) => req.userId ?? ipKeyGenerator(req.ip ?? "unknown"),
 })
+
+export const chatReadLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {message: "Too many chat reads. Pleas try again shortly."},
+    keyGenerator: (req: Request) => req.userId ?? ipKeyGenerator(req.ip ?? "unknown")
+})

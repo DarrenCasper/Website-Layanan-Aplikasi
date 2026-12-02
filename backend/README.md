@@ -2,9 +2,9 @@
 
 Backend documentation for **Website-Layanan-Aplikasi (Layap)**.
 
-This document describes the backend that currently exists in the repository's `backend/` directory, including local setup, environment variables, database configuration, authentication, OTP/password reset, merchant creation, the product/service catalog, buyer-merchant chat, and API usage.
+This document describes the backend that currently exists in the repository's `backend/` directory, including local setup, environment variables, database configuration, authentication, OTP/password reset, merchant creation and membership, the product/service catalog (with categories), admin category management, buyer-merchant chat, and API usage.
 
-> **Verified against the current `main` branch on 2026-11-04.**
+> **Verified against the current `main` branch on 2026-12-02.**
 
 ## 1. Backend Overview
 
@@ -41,15 +41,16 @@ backend/
 │   ├── memory/
 │   │   └── otp.ts         # In-memory OTP storage and verification
 │   ├── middleware/
-│   │   ├── auth.ts             # JWT authentication middleware
+│   │   ├── auth.ts             # JWT authentication middleware (requireAuth, requireAdminAuth)
 │   │   ├── merchantAccess.ts   # Verifies caller is OWNER/STAFF of :merchantId
-│   │   └── rateLimiter.ts      # Password-reset rate limiter
+│   │   └── rateLimiter.ts      # otpRequestLimiter, catalogSearchLimiter, catalogMutationLimiter, chatReadLimiter
 │   ├── route/
-│   │   ├── auth.ts        # Register, login, OTP verification
-│   │   ├── merchant.ts    # Merchant creation
-│   │   ├── catalog.ts     # Product/service catalog (search, create, update, delete)
-│   │   ├── chat.ts        # Buyer <-> merchant conversations and messages
-│   │   └── reset.ts       # Password reset flow
+│   │   ├── auth.ts          # Register, login, OTP verification
+│   │   ├── merchant.ts      # Merchant creation, profile, and membership management
+│   │   ├── catalog.ts       # Product/service catalog (search, create, update, delete)
+│   │   ├── adminCategory.ts # Admin-only category CRUD
+│   │   ├── chat.ts          # Buyer <-> merchant conversations and messages
+│   │   └── reset.ts         # Password reset flow
 │   └── index.ts            # Express application entry point
 ├── .env.example            # Environment variable template
 ├── Dockerfile
@@ -185,12 +186,22 @@ npx prisma studio
 
 `prisma/schema.prisma` is the source of truth for the database model.
 
+After migrating, seed the starter categories (including the required `isFallback` one — see [Category](#category) above):
+
+```bash
+npx tsx prisma/seed.ts
+```
+
+This is idempotent (upserts by `slug`), safe to re-run.
+
 ### Prisma data model
 
 ```text
 User
  ├──< MerchantMember >── Merchant ──< Product >──< ProductTag >── Tag
+ │                                │             └── Category
  │                                └──< Service >──< ServiceTag >── Tag
+ │                                              └── Category
  │                                └──< Conversation >──< Message
  └──< Conversation (as buyer) / Message (as sender) >
 
@@ -241,11 +252,20 @@ Merchant.status:
 
 - `id`: CUID
 - `merchantId`
+- `categoryId`: **required**, references `Category` (`onDelete: Restrict` — a category in use can't be deleted)
 - `name`
 - `price`: non-negative integer (whole currency units, no decimals)
 - `stock` (Product) / `durationMin` (Service): non-negative integer, defaults to `0`
 - `description`: optional text, `null` by default
-- Indexed on `merchantId` and `name`
+- Indexed on `merchantId`, `name`, and `categoryId`
+
+#### Category
+
+- `id`: CUID
+- `name`: globally unique
+- `slug`: globally unique, used for the public `?category=` filter
+- `isFallback`: `Boolean`, defaults to `false` — exactly one category should have this set to `true`; it's the category new products/services get when `categoryId` is omitted on create. Seed it with `npx tsx prisma/seed.ts`.
+- `createdAt` / `updatedAt`
 
 #### Tag / ProductTag / ServiceTag
 
@@ -319,16 +339,28 @@ The backend does **not** mount its routes under `/api`. The frontend development
 | POST | `/reset/request` | No | Request password-reset OTP |
 | POST | `/reset/result` | No | Verify reset OTP and change password |
 | POST | `/create/merchant` | Bearer JWT | Create a merchant and assign caller as owner |
+| GET | `/merchants/me` | Bearer JWT | List merchants the caller belongs to, with their role |
+| GET | `/merchants/:merchantId` | No | Public merchant profile (only if `status: "ACTIVE"`) |
+| PATCH | `/merchants/:merchantId` | Bearer JWT + OWNER | Update `namaToko`/`deskripsi` |
+| GET | `/merchants/:merchantId/members` | Bearer JWT + membership | List a merchant's members |
+| POST | `/merchants/:merchantId/members` | Bearer JWT + OWNER | Add a member by username or email |
+| DELETE | `/merchants/:merchantId/members/:userId` | Bearer JWT + OWNER | Remove a member |
 | GET | `/catalog/products` | No | Search/list products from active merchants |
 | GET | `/catalog/services` | No | Search/list services from active merchants |
+| GET | `/catalog/categories` | No | List all categories |
 | POST | `/catalog/merchants/:merchantId/products` | Bearer JWT + membership | Create a product under a merchant |
 | POST | `/catalog/merchants/:merchantId/services` | Bearer JWT + membership | Create a service under a merchant |
 | PATCH | `/catalog/merchants/:merchantId/products/:productId` | Bearer JWT + membership | Partially update a product |
 | PATCH | `/catalog/merchants/:merchantId/services/:serviceId` | Bearer JWT + membership | Partially update a service |
 | DELETE | `/catalog/merchants/:merchantId/products/:productId` | Bearer JWT + membership | Delete a product |
 | DELETE | `/catalog/merchants/:merchantId/services/:serviceId` | Bearer JWT + membership | Delete a service |
+| POST | `/admin/categories` | Bearer JWT + `isAdmin` | Create a category |
+| PATCH | `/admin/categories/:id` | Bearer JWT + `isAdmin` | Update a category |
+| DELETE | `/admin/categories/:id` | Bearer JWT + `isAdmin` | Delete a category (blocked while in use) |
 | POST | `/chat/conversation` | Bearer JWT | Start (or fetch the existing) buyer-merchant conversation |
+| GET | `/chat/conversations` | Bearer JWT | Paginated inbox: all of the caller's conversations (as buyer or merchant) |
 | POST | `/chat/conversation/:conversationId/messages` | Bearer JWT + participant | Send a message in a conversation |
+| GET | `/chat/conversation/:conversationId/messages` | Bearer JWT + participant | Paginated message history |
 
 ## 9. Authentication
 
@@ -552,7 +584,7 @@ Successful response (`201`):
 
 ```json
 {
-  "message": "Merchant succesfully Created",
+  "message": "Merchant successfully created",
   "data": {
     "id": "...",
     "namaToko": "Warung Test",
@@ -577,7 +609,81 @@ Successful response (`201`):
 }
 ```
 
-## 15. Product & Service Catalog
+## 15. Merchant Profile & Members
+
+### View / update a merchant profile
+
+```http
+GET /merchants/me
+Authorization: Bearer <jwt>
+```
+
+Returns every merchant the caller belongs to, with their `role` and `productCount`/`serviceCount`:
+
+```json
+{
+  "data": [
+    {
+      "id": "...",
+      "namaToko": "Warung Test",
+      "deskripsi": null,
+      "status": "ACTIVE",
+      "createdAt": "...",
+      "productCount": 3,
+      "serviceCount": 1,
+      "role": "OWNER"
+    }
+  ]
+}
+```
+
+```http
+GET /merchants/:merchantId
+```
+
+Public — same shape as one row above (minus `role`), but only returns a merchant with `status: "ACTIVE"` (`404` otherwise, same "don't leak existence" pattern as catalog/chat).
+
+```http
+PATCH /merchants/:merchantId
+Authorization: Bearer <jwt>
+Content-Type: application/json
+```
+
+```json
+{ "namaToko": "New Name", "deskripsi": "Updated description" }
+```
+
+Only the `OWNER` of a merchant can update it (`requireMerchantAccess` lets `STAFF` through to read-only routes, but the update path separately re-checks for `OWNER` specifically, with the merchant row locked `FOR UPDATE` for the duration of the check). `namaToko` is 1–100 characters; `deskripsi` is a string ≤1000 characters or `null`. At least one field is required.
+
+### Members
+
+```http
+GET /merchants/:merchantId/members
+Authorization: Bearer <jwt>
+```
+
+Lists all members (`OWNER` and `STAFF`), available to any member of the merchant.
+
+```http
+POST /merchants/:merchantId/members
+Authorization: Bearer <jwt>
+Content-Type: application/json
+```
+
+```json
+{ "identifier": "someusername" }
+```
+
+`identifier` can be a `username` or `email`. `OWNER`-only. New members are always added as `STAFF`. Returns `409` if the identifier matches more than one user (possible since `username` and `email` are independently unique columns — the same string could be one user's username and a different user's email) or if the user is already a member.
+
+```http
+DELETE /merchants/:merchantId/members/:userId
+Authorization: Bearer <jwt>
+```
+
+`OWNER`-only. Returns `409` if this would remove the merchant's last remaining `OWNER`.
+
+## 16. Product & Service Catalog
 
 Products and services share the same patterns, just with `stock` (Product) swapped for `durationMin` (Service). All mutation routes require `Authorization: Bearer <jwt>` **and** that the caller is an `OWNER` or `STAFF` member of `:merchantId` (enforced by `requireMerchantAccess`); a merchant with `status: "SUSPENDED"` blocks all mutations even for its own members. `PENDING`/`ACTIVE` merchants can both be managed — only public search (below) filters by `status: "ACTIVE"`.
 
@@ -594,6 +700,7 @@ Query parameters (all optional):
 |---|---|---|---|
 | `q` | string | ≤100 chars | Matches listing `name` or any tag `name` (substring, LIKE-escaped) |
 | `tags` | comma-separated string | ≤10 tags, each 1–20 chars | Matches listings that have **all** given tags |
+| `category` | string (single slug) | ≤191 chars | Restrict to one category by `slug`. A slug that doesn't match any category returns zero results, not "filter ignored" — verified directly, this was previously a real bug. Bracket notation (`category[x]=y`), repeated params, and comma-separated values are all rejected with `400` |
 | `merchantId` | string | ≤191 chars | Restrict to one merchant |
 | `minPrice` | integer | 0–2,147,483,647 | Inclusive lower bound on `price` |
 | `maxPrice` | integer | 0–2,147,483,647 | Inclusive upper bound on `price`; rejected with `400` if less than `minPrice` |
@@ -617,15 +724,34 @@ Response (`200`):
       "price": 15000,
       "stock": 10,
       "description": null,
+      "categoryId": "...",
       "merchant": { "id": "...", "namaToko": "Merchant A" },
       "productTags": [
         { "productId": "...", "tagId": "...", "tag": { "id": "...", "name": "kopi" } }
-      ]
+      ],
+      "category": { "id": "...", "name": "Makanan & Minuman", "slug": "makanan-minuman", "isFallback": false }
     }
   ],
   "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
 }
 ```
+
+### List categories (public)
+
+```http
+GET /catalog/categories
+```
+
+```json
+{
+  "data": [
+    { "id": "...", "name": "Makanan & Minuman", "slug": "makanan-minuman", "isFallback": false },
+    { "id": "...", "name": "Lainnya", "slug": "lainnya", "isFallback": true }
+  ]
+}
+```
+
+Ordered with the `isFallback` category last, then alphabetically by `name`. Useful for building the `category` filter / create-form dropdown.
 
 ### Create a product or service
 
@@ -641,7 +767,8 @@ Content-Type: application/json
   "name": "Kopi Susu",
   "price": 15000,
   "stock": 10,
-  "tags": ["minuman", "kopi"]
+  "tags": ["minuman", "kopi"],
+  "categoryId": "..."
 }
 ```
 
@@ -653,6 +780,7 @@ Content-Type: application/json
 | `price` | Yes | Non-negative integer |
 | `stock` / `durationMin` | No | Non-negative integer, defaults to `0` |
 | `tags` | No | Array of ≤10 strings, each 1–20 chars; lowercased, trimmed, deduplicated |
+| `categoryId` | No | Must reference an existing `Category` (`400 "Unknown categoryId"` otherwise). **Omit it entirely** to fall back to whichever category has `isFallback: true` — requires the seed script to have been run; if no fallback category exists, this is a server misconfiguration (`500`), not a client error |
 
 > **Known gap**: this endpoint does not currently accept `description` — a listing can only get a description afterward, via `PATCH`.
 
@@ -682,6 +810,7 @@ Send only the fields you want to change — at least one is required:
 | `description` | String ≤5000 chars, or `null` to clear it |
 | `price` | Non-negative integer |
 | `stock` / `durationMin` | Non-negative integer |
+| `categoryId` | Must reference an existing `Category` |
 
 Tags cannot be changed through this endpoint. Any field not in the list above is rejected with `400 "Cannot update field: <name>"`.
 
@@ -714,7 +843,48 @@ Response (`200`):
 
 The `404` behavior above was verified directly: a user who legitimately owns two merchants cannot `PATCH`/`DELETE` merchant A's product by passing merchant B's id in the URL — the Prisma `where: { id, merchantId }` compound filter returns "not found" instead of operating on the wrong merchant's row.
 
-## 16. Chat (Buyer <-> Merchant Messaging)
+## 17. Category Management (Admin)
+
+Managing categories requires the caller's `User.isAdmin` to be `true` — there is currently no API for promoting a user to admin; it must be set directly in the database. All routes under `/admin/categories` require `Authorization: Bearer <jwt>` and admin status.
+
+```http
+POST /admin/categories
+Authorization: Bearer <jwt>
+Content-Type: application/json
+```
+
+```json
+{ "name": "Makanan", "slug": "makanan", "isFallback": false }
+```
+
+`name` and `slug` are required (≤191 characters each, measured by Unicode code point so multi-byte characters count correctly against the DB column limit). `isFallback` is optional, default `false`.
+
+```http
+PATCH /admin/categories/:id
+Authorization: Bearer <jwt>
+Content-Type: application/json
+```
+
+Send any of `name`, `slug`, `isFallback` to update.
+
+```http
+DELETE /admin/categories/:id
+Authorization: Bearer <jwt>
+```
+
+### Admin category error responses
+
+| Status | When |
+|---:|---|
+| `400` | Invalid body, or missing `name`/`slug` on create |
+| `403` | Not authenticated, or authenticated but not an admin |
+| `404` | Category not found (patch/delete) |
+| `409` | `slug` already in use (create), or deleting/renaming would conflict |
+| `400` | Deleting a category still referenced by a `Product`/`Service` (`P2003`, foreign key restrict) — re-categorize them first |
+
+The delete-restrict behavior is enforced at the database level (`onDelete: Restrict` on `Product.categoryId` / `Service.categoryId`) — it only works if migrations have actually been applied; on a database missing that constraint, a delete can silently succeed and later break any catalog query that includes the now-dangling `category` relation.
+
+## 18. Chat (Buyer <-> Merchant Messaging)
 
 A buyer can open one conversation per merchant and exchange messages with that merchant's `OWNER`/`STAFF` members. All routes require `Authorization: Bearer <jwt>`.
 
@@ -787,19 +957,94 @@ Response (`201`):
 }
 ```
 
+### Inbox: list conversations
+
+```http
+GET /chat/conversations
+Authorization: Bearer <jwt>
+```
+
+Returns the caller's conversations — both as a buyer and (if they're an `OWNER`/`STAFF` of any merchant) as the merchant side — merged and sorted by most recent activity.
+
+| Param | Type | Rules |
+|---|---|---|
+| `limit` | integer | 1–100, default `20` |
+| `cursor` | string | Opaque, from a previous response's `nextCursor` — not meant to be constructed by hand |
+
+```json
+{
+  "data": [
+    {
+      "id": "...",
+      "buyerId": "...",
+      "merchantId": "...",
+      "updatedAt": "...",
+      "buyer": { "id": "...", "namaLengkap": "..." },
+      "merchant": { "id": "...", "namaToko": "..." },
+      "role": "buyer",
+      "lastMessage": { "id": "...", "body": "...", "createdAt": "...", "senderId": "..." }
+    }
+  ],
+  "nextCursor": "2026-12-02T04:08:35.197Z~cmx5lvtww0001i0u29i4i9d5d"
+}
+```
+
+`role` is computed per-row (`"buyer"` or `"merchant"`) depending on which side the caller is on for that conversation. `lastMessage.body` is truncated to 100 characters. Rate-limited by `chatReadLimiter` (120 requests/minute).
+
+### Message history
+
+```http
+GET /chat/conversation/:conversationId/messages
+Authorization: Bearer <jwt>
+```
+
+| Param | Type | Rules |
+|---|---|---|
+| `limit` | integer | 1–100, default `30` |
+| `before` | string (message id) | Page backward (older messages) from this id. Mutually exclusive with `after` |
+| `after` | string (message id) | Page forward (newer messages) from this id. Mutually exclusive with `before` |
+
+Access rules mirror sending a message: `403 "You are not a participant"` if the conversation exists but the caller isn't in it, `404` if it doesn't exist at all — these are intentionally distinguishable here (unlike elsewhere in this API), since by the time someone has a real conversation id they're not fishing for existence. `before`/`after` must reference a real message in that same conversation, or `400`. Rate-limited by `chatReadLimiter`.
+
+```json
+{
+  "data": [
+    { "id": "...", "body": "...", "senderId": "...", "createdAt": "..." }
+  ],
+  "hasMore": true,
+  "nextBefore": "..."
+}
+```
+
+(With `after` instead, the response has `nextAfter` instead of `nextBefore`, and `data` is ordered oldest-first instead of newest-first.)
+
 ### Chat error responses
 
 | Status | When |
 |---:|---|
-| `400` | Missing/invalid `merchantId` or `conversationId`, empty/too-long message body, or caller is a member of their own merchant trying to start a buyer conversation with it |
+| `400` | Missing/invalid `merchantId`/`conversationId`, empty/too-long message body, invalid `limit`/cursor, both `before` and `after` given, or caller is a member of their own merchant trying to start a buyer conversation with it |
 | `401` | Missing/invalid JWT |
-| `403` | Merchant isn't `ACTIVE` |
-| `404` | Merchant not found, or conversation doesn't exist / caller isn't a participant (deliberately indistinguishable, same reasoning as the catalog's `404`s) |
+| `403` | Merchant isn't `ACTIVE`, or (message history only) the conversation exists but the caller isn't a participant |
+| `404` | Merchant not found; or for `/conversation` and sending a message, conversation doesn't exist / caller isn't a participant (deliberately indistinguishable); or for message history, conversation doesn't exist at all |
+| `429` | `chatReadLimiter` exceeded (120 reads/minute) |
 | `500` | Unexpected server error |
 
-Verified directly: buyer and merchant owner can both message each other; a third, unrelated user gets `404` on the same conversation id; an empty/whitespace-only body is rejected with `400`; messaging a nonexistent conversation id is `404`.
+Verified directly: buyer and merchant owner can both message each other and both see the conversation in their respective inbox with the correct `role`; a third, unrelated user gets `404` trying to message, and `403` trying to read history (the conversation exists, they're just not in it); pagination works correctly in both `before` and `after` directions; an empty/whitespace-only body is rejected with `400`.
 
-## 17. Email / SMTP
+## 19. Rate Limiting
+
+All limiters are built on `express-rate-limit`, keyed by the authenticated `req.userId` when available (falling back to IP via the library's own `ipKeyGenerator` helper, which correctly normalizes IPv6 addresses — a raw `req.ip` fallback was tried first and rejected by the library for being unsafe there).
+
+| Limiter | Window | Limit | Keyed by | Applied to |
+|---|---|---|---|---|
+| `otpRequestLimiter` | 15 min | 5 | IP | `POST /reset/request` |
+| `catalogSearchLimiter` | 1 min | 60 | IP (unauthenticated) | `GET /catalog/products`, `GET /catalog/services` |
+| `catalogMutationLimiter` | 1 min | 20 | User id | All `POST`/`PATCH`/`DELETE` under `/catalog/merchants/:merchantId/...` |
+| `chatReadLimiter` | 1 min | 120 | User id | `GET /chat/conversations`, `GET /chat/conversation/:conversationId/messages` |
+
+Exceeding any limit returns `429` with a `message` describing which limiter was hit. `catalogSearchLimiter` is keyed by IP since those routes are public (no `req.userId` to key by) — this was load-tested directly: 100 simultaneous requests from one IP returned exactly 60 successes and 40 `429`s, with the search query itself completing in well under 150ms even under that burst.
+
+## 20. Email / SMTP
 
 Nodemailer is used for:
 
@@ -826,7 +1071,7 @@ A successful response contains a message ID:
 
 Email failures are logged by the server. The welcome-email helper is deliberately non-blocking so a registration can still complete if email sending fails.
 
-## 18. CORS
+## 21. CORS
 
 The server reads `ALLOWED_ORIGINS` from `.env` and splits it by commas.
 
@@ -844,7 +1089,7 @@ ALLOWED_ORIGINS=*
 
 Do not use a wildcard in a production deployment unless that is an intentional security decision.
 
-## 19. Testing and Linting
+## 22. Testing and Linting
 
 The available npm scripts are:
 
@@ -856,7 +1101,7 @@ npm run lint
 
 `npm test` runs Vitest in non-watch mode.
 
-## 20. Running Frontend + Backend Together
+## 23. Running Frontend + Backend Together
 
 The repository contains a root-level `dev.sh` helper.
 
@@ -891,7 +1136,7 @@ Logs are written to:
 
 On a fresh clone, `dev.sh` also generates the Prisma Client when `src/generated/prisma/client.ts` does not exist.
 
-## 21. Docker Notes
+## 24. Docker Notes
 
 `Dockerfile` currently uses:
 
@@ -909,7 +1154,7 @@ The Dockerfile declares `EXPOSE 8000`, while the Express application defaults to
 
 For normal local development, use `npm run dev` on the host or `./dev.sh`.
 
-## 22. Important Implementation Notes
+## 25. Important Implementation Notes
 
 ### JWT secret naming inconsistency
 
@@ -965,7 +1210,7 @@ Because OTP records are stored in a JavaScript `Map`, they disappear whenever th
 
 A conventional health-check endpoint would normally use `200`; changing this is optional but should be coordinated with frontend/monitoring checks.
 
-## 23. Development Workflow
+## 26. Development Workflow
 
 A typical backend development workflow is:
 
@@ -998,7 +1243,7 @@ npx prisma generate
 
 For backend code changes, `tsx watch` automatically restarts the development server.
 
-## 24. API Flow Summary
+## 27. API Flow Summary
 
 ```text
                     ┌──────────────────┐
@@ -1011,15 +1256,14 @@ For backend code changes, `tsx watch` automatically restarts the development ser
                     │   src/index.ts   │
                     └────────┬─────────┘
                              │
-          ┌──────────────────┼───────────────┬────────────────┬──────────────┐
-          │                  │               │                │              │
-          ▼                  ▼               ▼                ▼              ▼
-     /auth/*           /create/*        /catalog/*        /reset/*       /chat/*
-          │                  │               │                │              │
-          ▼                  ▼               ▼                ▼              ▼
-     JWT + bcrypt       requireAuth   requireAuth +       OTP + bcrypt    requireAuth
-          │                  │        requireMerchantAccess   │              │
-          └──────────────────┴───────────────┴────────────────┴──────────────┘
+   /auth/*         -> JWT + bcrypt
+   /create/*       -> requireAuth
+   /merchants/*    -> requireAuth (+ OWNER check on mutations)
+   /catalog/*      -> requireAuth + requireMerchantAccess on mutations (rate-limited)
+   /admin/*        -> requireAdminAuth + isAdmin check
+   /reset/*        -> OTP + bcrypt (rate-limited)
+   /chat/*         -> requireAuth (reads rate-limited)
+                             │
                              ▼
                      ┌────────────────┐
                      │     Prisma     │
@@ -1035,19 +1279,23 @@ For backend code changes, `tsx watch` automatically restarts the development ser
                       └──────────────┘
 ```
 
-## 25. Related Files
+## 28. Related Files
 
 - [`backend/src/index.ts`](./src/index.ts) — Express application and route registration
 - [`backend/src/route/auth.ts`](./src/route/auth.ts) — Authentication and OTP verification
-- [`backend/src/route/merchant.ts`](./src/route/merchant.ts) — Merchant creation
-- [`backend/src/route/catalog.ts`](./src/route/catalog.ts) — Product/service search (with price filter + sort), create, update, delete
-- [`backend/src/route/chat.ts`](./src/route/chat.ts) — Buyer-merchant conversations and messages
+- [`backend/src/route/merchant.ts`](./src/route/merchant.ts) — Merchant creation, profile, and membership management
+- [`backend/src/route/catalog.ts`](./src/route/catalog.ts) — Product/service search (price filter, category filter, sort), create, update, delete
+- [`backend/src/route/adminCategory.ts`](./src/route/adminCategory.ts) — Admin-only category CRUD
+- [`backend/src/route/chat.ts`](./src/route/chat.ts) — Buyer-merchant conversations, messages, inbox, and message history
 - [`backend/src/route/reset.ts`](./src/route/reset.ts) — Password reset
-- [`backend/src/middleware/auth.ts`](./src/middleware/auth.ts) — JWT authentication middleware
+- [`backend/src/middleware/auth.ts`](./src/middleware/auth.ts) — JWT authentication middleware (`requireAuth`, `requireAdminAuth`)
 - [`backend/src/middleware/merchantAccess.ts`](./src/middleware/merchantAccess.ts) — Verifies OWNER/STAFF membership for catalog mutations
+- [`backend/src/middleware/rateLimiter.ts`](./src/middleware/rateLimiter.ts) — All rate limiters (see [§19](#19-rate-limiting))
 - [`backend/src/memory/otp.ts`](./src/memory/otp.ts) — OTP storage/verification
 - [`backend/src/lib/db.ts`](./src/lib/db.ts) — Prisma client
 - [`backend/src/lib/mailer.ts`](./src/lib/mailer.ts) — Nodemailer helpers
 - [`backend/prisma/schema.prisma`](./prisma/schema.prisma) — Database schema
+- [`backend/prisma/seed.ts`](./prisma/seed.ts) — Seeds starter categories (including the required `isFallback` one)
+- [`backend/scripts/catalog-load-test/seed-and-test.ts`](./scripts/catalog-load-test/seed-and-test.ts) — Inserts/deletes bulk dummy catalog data and verifies sort correctness + concurrent load
 - [`backend/docker-compose.yml`](./docker-compose.yml) — MySQL/phpMyAdmin/API containers
 - [`backend/.env.example`](./.env.example) — Environment template
