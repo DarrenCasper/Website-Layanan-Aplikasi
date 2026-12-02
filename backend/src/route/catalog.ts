@@ -1,11 +1,10 @@
-import { response, Router, type Request, type Response } from "express"
+import { Router, type Request, type Response } from "express"
 import { requireAuth } from "../middleware/auth.ts"
 import { Prisma } from "../generated/prisma/client.ts"
 import { prisma } from "../lib/db.ts"
 import { requireMerchantAccess } from "../middleware/merchantAccess.ts"
 import { catalogSearchLimiter, catalogMutationLimiter } from "../middleware/rateLimiter.ts"
-import { queryObjects } from "node:v8";
-import { objectEnumValues, raw } from "@prisma/client/runtime/binary";
+
 
 const catalogRouter = Router()
 
