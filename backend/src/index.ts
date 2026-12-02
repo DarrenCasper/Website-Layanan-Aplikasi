@@ -7,7 +7,7 @@ dns.setDefaultResultOrder("ipv4first")
 import express, {type Response, type Request, type NextFunction, type ErrorRequestHandler} from 'express'
 import { prisma } from "./lib/db.ts"
 import authRouter from './route/auth.ts'
-import merchantRouter from './route/merchant.ts'
+import merchantRouter, { merchantProfileRouter } from './route/merchant.ts'
 import resetRouter from "./route/reset.ts"
 import catalogRouter from "./route/catalog.ts"
 import chatRouter from "./route/chat.ts"
@@ -81,6 +81,7 @@ const errorHandler: ErrorRequestHandler = (err: Error, _req: Request, res: Respo
 // Add route here if there is new endpoint for frontend
 app.use("/auth", authRouter)
 app.use("/create", merchantRouter)
+app.use("/merchants", merchantProfileRouter)
 app.use("/reset", resetRouter)
 app.use("/catalog", catalogRouter)
 app.use("/chat", chatRouter)
